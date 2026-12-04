@@ -433,3 +433,106 @@ def test_dry_run_with_refused_dockerfile_returns_false_and_never_builds(tmp_path
     ok = dg.run(p, 3, generate=lambda pr: "# syntax=evil/frontend\nFROM x\n",
                 build=lambda path: (built.append(1), (True, ""))[1], log=lambda m: None, dry_run=True)
     assert ok is False and not built
+
+
+# --- --replay --------------------------------------------------------------------
+
+FIXTURE = ROOT / "fixtures/node-app-replay.json"
+
+
+def no_outside_world(monkeypatch):
+    """Fail the test if replay reaches for the model, Docker or the network."""
+    for name in ("ollama_generate", "docker_build", "docker_daemon_error"):
+        monkeypatch.setattr(dg, name, lambda *a, _n=name, **k: pytest.fail(f"replay called {_n}"))
+    monkeypatch.setattr(dg.subprocess, "run", lambda *a, **k: pytest.fail("replay ran a subprocess"))
+    monkeypatch.setattr(dg.urllib.request, "urlopen", lambda *a, **k: pytest.fail("replay opened a URL"))
+
+
+def test_bundled_fixture_is_labeled_and_fails_then_fixes():
+    data = json.loads(FIXTURE.read_text())
+    assert data["label"] == "illustrative fixture"
+    assert "not a captured transcript" in data["note"]
+    builds = [a["build"]["ok"] for a in data["attempts"]]
+    assert builds == [False, True]
+    for attempt in data["attempts"]:
+        assert "illustrative" in attempt["build"]["output"]
+    assert set(data["files"]) == {"package.json", "index.js"}
+
+
+def test_replay_plays_fail_then_fix_without_model_or_docker(monkeypatch, capsys, tmp_path):
+    no_outside_world(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    assert dg.main(["--replay", str(FIXTURE)]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("=== REPLAY (illustrative fixture)")
+    assert "not a captured transcript" in out
+    assert "Attempt 1 failed" in out and "Build succeeded on attempt 2" in out
+    assert out.index("--- Dockerfile, attempt 1 ---") < out.index("Attempt 1 failed") < out.index(
+        "--- Dockerfile, attempt 2 ---")
+    assert out.rstrip().endswith("has been removed ===")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_replay_retry_prompt_carries_recorded_failure(monkeypatch):
+    prompts = []
+    real_run = dg.run
+
+    def spy_run(path, attempts, generate, build, **kw):
+        return real_run(path, attempts, lambda pr: (prompts.append(pr), generate(pr))[1], build, **kw)
+
+    monkeypatch.setattr(dg, "run", spy_run)
+    assert dg.replay(FIXTURE, log=lambda m: None)
+    assert len(prompts) == 2
+    assert "express" in prompts[0]  # the fixture's package.json reaches the prompt
+    assert "COPY . ." in prompts[1] and "permission errors" in prompts[1]
+
+
+def test_replay_all_failures_exits_1(tmp_path, monkeypatch):
+    no_outside_world(monkeypatch)
+    fixture = tmp_path / "f.json"
+    fixture.write_text(json.dumps({"label": "test", "attempts": [
+        {"reply": "FROM a\n", "build": {"ok": False, "output": "boom"}}]}))
+    assert dg.main(["--replay", str(fixture)]) == 1
+
+
+def test_replay_refused_attempt_needs_no_build_result(tmp_path, monkeypatch):
+    no_outside_world(monkeypatch)
+    fixture = tmp_path / "f.json"
+    fixture.write_text(json.dumps({"label": "test", "attempts": [
+        {"reply": REFUSED["mount"]},
+        {"reply": "FROM golang:1.22\n", "build": {"ok": True, "output": ""}}]}))
+    assert dg.main(["--replay", str(fixture)]) == 0
+
+
+@pytest.mark.parametrize("content", [
+    "not json",
+    json.dumps({"attempts": [{"reply": "FROM a\n"}]}),                                   # no label
+    json.dumps({"label": "  ", "attempts": [{"reply": "FROM a\n"}]}),                    # blank label
+    json.dumps({"label": "x", "attempts": []}),                                          # no attempts
+    json.dumps({"label": "x", "attempts": [{"build": {"ok": True}}]}),                   # no reply
+    json.dumps({"label": "x", "attempts": [{"reply": "FROM a\n", "build": {"ok": "yes"}}]}),
+    json.dumps({"label": "x", "files": {"../escape": "x"}, "attempts": [{"reply": "FROM a\n"}]}),
+    json.dumps({"label": "x", "files": {"sub/app.py": "x"}, "attempts": [{"reply": "FROM a\n"}]}),
+    json.dumps({"label": "x", "attempts": [{"reply": "FROM a\n"}]}),                     # built, no result
+])
+def test_replay_malformed_fixture_exits_2(tmp_path, monkeypatch, capsys, content):
+    no_outside_world(monkeypatch)
+    fixture = tmp_path / "f.json"
+    fixture.write_text(content)
+    assert dg.main(["--replay", str(fixture)]) == 2
+    assert "error:" in capsys.readouterr().err
+    assert not (tmp_path / "escape").exists()
+
+
+def test_replay_missing_fixture_exits_2(tmp_path):
+    assert dg.main(["--replay", str(tmp_path / "missing.json")]) == 2
+
+
+@pytest.mark.parametrize("extra", [["somedir"], ["--dry-run"]])
+def test_replay_rejects_other_modes(extra):
+    assert dg.main(["--replay", str(FIXTURE), *extra]) == 2
+
+
+def test_project_required_without_replay(capsys):
+    assert dg.main([]) == 2
+    assert "--replay" in capsys.readouterr().err

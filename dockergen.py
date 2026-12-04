@@ -15,12 +15,13 @@ Usage:
     python3 dockergen.py path/to/app --model qwen2.5-coder:7b --attempts 3
     python3 dockergen.py path/to/app --network none
     python3 dockergen.py path/to/app --dry-run
+    python3 dockergen.py --replay fixtures/node-app-replay.json   # no model, no Docker
 
 Exit codes: 0 a Dockerfile was built (or, with --dry-run, written);
 1 every attempt failed or was refused (the last Dockerfile is left in place);
 2 usage or setup error (bad arguments, Docker missing or its daemon unreachable,
 Ollama unreachable or returning an empty or malformed reply, symlinked
-Dockerfile).
+Dockerfile, unreadable or malformed replay fixture).
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -200,6 +202,63 @@ def docker_daemon_error() -> str | None:
     return None
 
 
+def load_replay(path: Path) -> dict:
+    """Read a replay fixture: a labeled list of recorded model replies and build results."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"cannot read replay fixture {path}: {exc}") from exc
+    attempts = data.get("attempts") if isinstance(data, dict) else None
+    if not isinstance(data, dict) or not str(data.get("label", "")).strip():
+        raise RuntimeError(f"replay fixture {path} has no label")
+    if not isinstance(attempts, list) or not attempts:
+        raise RuntimeError(f"replay fixture {path} has no attempts")
+    for i, attempt in enumerate(attempts, 1):
+        build = attempt.get("build") if isinstance(attempt, dict) else None
+        if not isinstance(attempt, dict) or not isinstance(attempt.get("reply"), str):
+            raise RuntimeError(f"replay fixture {path}: attempt {i} has no model reply")
+        if build is not None and not (isinstance(build, dict) and isinstance(build.get("ok"), bool)
+                                      and isinstance(build.get("output", ""), str)):
+            raise RuntimeError(f"replay fixture {path}: attempt {i} has a malformed build result")
+    files = data.get("files", {})
+    if not isinstance(files, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in files.items()):
+        raise RuntimeError(f"replay fixture {path}: files must map names to text")
+    if any(Path(name).name != name or name in ("", ".", "..") for name in files):
+        raise RuntimeError(f"replay fixture {path}: file names must be plain names, not paths")
+    return data
+
+
+def replay(path: Path, log: Callable[[str], None] = print) -> bool:
+    """Play a recorded run back through the real loop. The model replies and build results
+    come from the fixture, so no model, Docker or network is used, and nothing is written
+    outside a temporary directory."""
+    data = load_replay(path)
+    attempts = data["attempts"]
+    replies = iter(a["reply"] for a in attempts)
+    builds = iter((a["build"]["ok"], a["build"].get("output", "")) for a in attempts if a.get("build"))
+    label = data["label"].strip()
+
+    def generate(prompt: str) -> str:
+        return next(replies)
+
+    def build(project: Path) -> tuple[bool, str]:
+        try:
+            return next(builds)
+        except StopIteration:
+            raise RuntimeError(f"replay fixture {path} has fewer build results than built attempts") from None
+
+    log(f"=== REPLAY ({label}): no model or Docker is used; replies and build output come from {path.name} ===")
+    if data.get("note"):
+        log(str(data["note"]).strip())
+    with tempfile.TemporaryDirectory(prefix="dockergen-replay-") as tmp:
+        project = Path(tmp)
+        for name, text in data.get("files", {}).items():
+            (project / name).write_text(text, encoding="utf-8")
+        ok = run(project, len(attempts), generate=generate, build=build, log=log)
+    log(f"=== END REPLAY ({label}); the temporary project directory has been removed ===")
+    return ok
+
+
 def backup_path(path: Path) -> Path:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     candidate = path / f"Dockerfile.bak-{stamp}"
@@ -277,7 +336,7 @@ def run(path: Path, attempts: int, generate: Callable[[str], str],
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("project", type=Path, help="project directory to containerize")
+    parser.add_argument("project", type=Path, nargs="?", help="project directory to containerize")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--url", default=DEFAULT_URL,
                         help="Ollama generate endpoint; a remote host receives file names and the manifest")
@@ -289,8 +348,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="write and print one Dockerfile, do not build it")
     parser.add_argument("--llm-timeout", type=float, default=300)
     parser.add_argument("--build-timeout", type=float, default=900)
+    parser.add_argument("--replay", type=Path, metavar="FIXTURE",
+                        help="play back a recorded run from a fixture file; no model or Docker needed")
     args = parser.parse_args(argv)
 
+    if args.replay is not None:
+        if args.project is not None or args.dry_run:
+            print("error: --replay takes no project or --dry-run", file=sys.stderr)
+            return 2
+        try:
+            return 0 if replay(args.replay) else 1
+        except RuntimeError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+    if args.project is None:
+        print("error: a project directory is required (or use --replay FIXTURE)", file=sys.stderr)
+        return 2
     if not args.project.is_dir():
         print(f"error: {args.project} is not a directory", file=sys.stderr)
         return 2

@@ -1,0 +1,24 @@
+{
+  "label": "illustrative fixture",
+  "note": "This is not a captured transcript. It is an illustrative fixture modeled on the Node.js failure described in FAILURES.md: the first Dockerfile copies the whole project, local node_modules included, and the retry switches to a multi-stage build that copies only what it needs. The Dockerfiles and build output below were written by hand to show the loop; they were not produced by a model or by docker build.",
+  "files": {
+    "package.json": "{\n  \"name\": \"node-app\",\n  \"version\": \"1.0.0\",\n  \"private\": true,\n  \"main\": \"index.js\",\n  \"scripts\": { \"start\": \"node index.js\" },\n  \"dependencies\": { \"express\": \"4.18.2\" }\n}\n",
+    "index.js": "const express = require(\"express\");\n\nconst app = express();\nconst port = process.env.PORT || 3000;\n\napp.get(\"/\", (req, res) => res.json({ status: \"ok\", app: \"node-app\" }));\n\napp.listen(port, () => console.log(`node-app listening on ${port}`));\n"
+  },
+  "attempts": [
+    {
+      "reply": "```dockerfile\nFROM node:20.11-alpine\nWORKDIR /app\nCOPY . .\nRUN npm install\nUSER node\nCMD [\"node\", \"index.js\"]\n```",
+      "build": {
+        "ok": false,
+        "output": "[illustrative build output, written by hand]\n#7 [3/4] COPY . .\n#8 [4/4] RUN npm install\n#8 ERROR: npm install hit permission errors on the local node_modules copied in by COPY . .\nERROR: failed to solve: process \"/bin/sh -c npm install\" did not complete successfully: exit code: 1"
+      }
+    },
+    {
+      "reply": "```dockerfile\nFROM node:20.11-alpine AS deps\nWORKDIR /app\nCOPY package.json ./\nRUN npm install --omit=dev\n\nFROM node:20.11-alpine\nWORKDIR /app\nCOPY --from=deps /app/node_modules ./node_modules\nCOPY package.json index.js ./\nUSER node\nCMD [\"node\", \"index.js\"]\n```",
+      "build": {
+        "ok": true,
+        "output": "[illustrative build output, written by hand]\n#12 naming to docker.io/library/dockergen-test done"
+      }
+    }
+  ]
+}
