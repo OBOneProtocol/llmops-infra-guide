@@ -1,9 +1,9 @@
 # dockergen
 
-**Dockerfiles from a local LLM, judged by `docker build`. When a build fails, the error goes back to the model for the next attempt.**
+**The tool in this repo is dockergen. It writes Dockerfiles with a local model and checks them with `docker build`.**
 
 [![tests](https://github.com/OBOneProtocol/llmops-infra-guide/actions/workflows/tests.yml/badge.svg)](https://github.com/OBOneProtocol/llmops-infra-guide/actions/workflows/tests.yml)
-![Tested on Python 3.12](https://img.shields.io/badge/tested_on-Python_3.12-3776AB?style=flat&logo=python&logoColor=white)
+![Python 3.11 to 3.14](https://img.shields.io/badge/python-3.11_to_3.14-3776AB?style=flat&logo=python&logoColor=white)
 ![No dependencies](https://img.shields.io/badge/dependencies-standard_library_only-555?style=flat)
 ![Tests run offline](https://img.shields.io/badge/tests-offline%2C_no_Docker_needed-555?style=flat)
 ![Backend: Ollama](https://img.shields.io/badge/LLM-Ollama-555?style=flat)
@@ -15,19 +15,47 @@
   </picture>
 </p>
 
-A successful build is the only thing that counts as success. Every Dockerfile
-is printed before it is built, an existing `Dockerfile` is backed up first, and
-`--dry-run` lets you review one without building anything.
+## Why
+
+A model can write a Dockerfile that reads well and still doesn't build.
+dockergen doesn't take the model's word for it: `docker build` decides, and when
+a build fails, the error goes back to the model for the next attempt. A
+successful build is the only thing that counts as success. Every Dockerfile is
+printed before it is built, an existing `Dockerfile` is backed up first, and
+`--dry-run` lets you review one without building anything. The failures seen so
+far are logged in [FAILURES.md](FAILURES.md).
+
+## Requirements
+
+- **Python 3.11 to 3.14**, the range the CI matrix covers. `dockergen.py` is one file and uses only the standard library.
+- **Docker** with the daemon running (not needed for `--dry-run` or `--replay`).
+- **[Ollama](https://ollama.com)** with a model pulled, `qwen2.5-coder:7b` by default (not needed for `--replay`).
+- **For the tests only:** pytest 9.2.0 and its dependencies, pinned with hashes in [`requirements-dev.txt`](requirements-dev.txt).
 
 ## Quickstart
+
+> [!WARNING]
+> **Builds have network access by default.** The model writes the `RUN` steps, and
+> `docker build` executes them on your machine with the network on, so a bad step can
+> download or send data. Read each Dockerfile before it builds, start with `--dry-run`,
+> and add `--network none` whenever the project doesn't install dependencies at build
+> time. Only run dockergen on projects you trust. See [Safety](#safety).
 
 ```bash
 git clone https://github.com/OBOneProtocol/llmops-infra-guide.git
 cd llmops-infra-guide
+python3 dockergen.py --replay fixtures/node-app-replay.json   # watch the loop: no model, no Docker
 ollama pull qwen2.5-coder:7b          # needs Ollama and Docker running locally
 python3 dockergen.py samples/flask-app --dry-run   # write and print, build nothing
 python3 dockergen.py samples/flask-app             # generate, build, retry on failure
 ```
+
+`--replay` plays a fail-then-fix run back through the real loop, with the model
+replies and build results read from a fixture. The bundled
+[`fixtures/node-app-replay.json`](fixtures/node-app-replay.json) is an
+**illustrative fixture**, written by hand from the Node.js failure in
+[FAILURES.md](FAILURES.md), not a captured transcript; the replay says so when it
+starts.
 
 ## Sample results
 
@@ -58,6 +86,8 @@ python3 dockergen.py samples/flask-app
 python3 dockergen.py path/to/app --model qwen2.5-coder:1.5b --attempts 5
 python3 dockergen.py path/to/app --network none   # RUN steps get no network
 python3 dockergen.py path/to/app --dry-run        # write and print one Dockerfile, build nothing
+python3 dockergen.py path/to/app --smoke          # after the build, start the image locked down
+python3 dockergen.py --replay fixtures/node-app-replay.json   # play back a fixture, no model or Docker
 ```
 
 | Option | Default | Meaning |
@@ -69,18 +99,22 @@ python3 dockergen.py path/to/app --dry-run        # write and print one Dockerfi
 | `--network` | `default` | network for `RUN` steps during the build: `default` or `none` |
 | `--dry-run` | off | write and print one Dockerfile, do not build it |
 | `--llm-timeout`, `--build-timeout` | `300`, `900` s | per-call limits |
+| `--smoke` | off | after a successful build, start the image locked down (see Safety); a failed start goes back to the model as a failed attempt |
+| `--smoke-timeout` | `10` s | how long the smoke run may last; still running at the limit counts as started, and the container is removed |
+| `--replay FIXTURE` | off | play back a recorded or illustrative run from a fixture; no project, model or Docker needed |
 
 | Exit code | Meaning |
 |---|---|
-| `0` | a Dockerfile was written and built (with `--dry-run`: written and printed, not built) |
-| `1` | every attempt failed to build or was refused by `check_dockerfile` (with `--dry-run`: the one Dockerfile would be refused); the last Dockerfile is left for inspection |
-| `2` | usage or setup error: not a directory, `--attempts` below 1, Docker not on PATH or its daemon unreachable, Ollama unreachable or its reply malformed or empty, `Dockerfile` is a symlink |
+| `0` | a Dockerfile was written and built (with `--smoke`: and the image started; with `--dry-run`: written and printed, not built; with `--replay`: the replayed run ended in a build) |
+| `1` | every attempt failed to build, failed the smoke check or was refused by `check_dockerfile` (with `--dry-run`: the one Dockerfile would be refused); the last Dockerfile is left for inspection |
+| `2` | usage or setup error: not a directory, `--attempts` below 1, Docker not on PATH or its daemon unreachable, Ollama unreachable or its reply malformed or empty, `Dockerfile` is a symlink, replay fixture missing or malformed |
 
 ## Safety
 
 - **The model's `RUN` steps execute.** `docker build` runs every `RUN` line the model writes, on your machine, inside the build container. Use dockergen on projects you trust and read the Dockerfile it prints before each build.
 - **`--network none`** gives `RUN` steps no network, so they cannot download or send anything. Base images are still pulled. Builds that install dependencies at build time (`pip install`, `npm install`, `go mod download` with real modules) will fail under it.
 - **`--dry-run`** writes and prints one Dockerfile and builds nothing, so you can review it first.
+- **`--smoke` is off by default.** When you turn it on, the built image is started once with `docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 256m`, for at most `--smoke-timeout` seconds. It never mounts the Docker socket or any host path and publishes no ports. Passing means the container was still running at the time limit (then it is removed) or exited 0; any other exit, such as `docker run` exit 125 for a missing user, fails the attempt.
 - **Refused features.** A Dockerfile is not built if it uses a `# syntax=` directive (custom BuildKit frontend), `--mount=`, `--network=` or `--security=` flags, or `ADD` from an `http(s)://` URL.
 - **Symlinks.** A `Dockerfile` that is a symlink stops the run (exit 2) and the file is written with `O_NOFOLLOW`. A dependency manifest that is a symlink or resolves outside the project is skipped, so it never reaches the prompt.
 - **`COPY . .` copies everything** in the project directory, including files like `.env`, unless a `.dockerignore` excludes them. The image stays local, but check before you push it anywhere.
@@ -95,13 +129,28 @@ No third-party Python packages are needed; the tool uses only the standard libra
 ## Tests
 
 ```bash
-python3 -m pytest -q tests
+python3 -m venv .venv && . .venv/bin/activate
+python3 -m pip install --require-hashes -r requirements-dev.txt
+python3 -m pytest -q
 ```
 
-The tests run offline: the model and `docker build` are replaced by fakes, so they check the loop itself (retry prompt contents, error truncation, backups that never overwrite, exit codes 0/1/2 from `main()`), reply parsing (fence variants, empty and malformed Ollama replies), the safety checks (each refused pattern, refused Dockerfiles never built, symlinks, `--dry-run`, the remote `--url` warning) and the sample manifests. CI runs them on every push with read-only permissions and SHA-pinned actions.
+The tests run offline: the model and `docker build` are replaced by fakes, so they check the loop itself (retry prompt contents, error truncation, backups that never overwrite, exit codes 0/1/2 from `main()`), reply parsing (fence variants, empty and malformed Ollama replies), the safety checks (each refused pattern, refused Dockerfiles never built, symlinks, `--dry-run`, the remote `--url` warning), the sample manifests, `--replay` (no model, Docker, subprocess or URL is touched) and the `--smoke` command (every lockdown flag is in the argv, no mounts or published ports). CI runs them on every push on Python 3.11 to 3.14, with read-only permissions, SHA-pinned actions and hash-checked test dependencies.
+
+One end-to-end test needs a real Ollama model and Docker, so it is skipped by default and in CI:
+
+```bash
+python3 -m pytest -m integration                      # builds a copy of samples/go-app
+DOCKERGEN_MODEL=qwen2.5-coder:1.5b DOCKERGEN_SAMPLE=flask-app python3 -m pytest -m integration
+```
+
+To keep a record, `scripts/retest.py` runs dockergen on a copy of one sample and appends a dated row (with the dockergen commit SHA, model, flags, exit code and outcome) to `results/retest-log.md`. Failed runs are recorded too.
+
+```bash
+python3 scripts/retest.py --model qwen2.5-coder:7b --sample go-app --network none --smoke
+```
 
 ## Limits
 
 - One project directory at a time; monorepos need a path per service.
-- Success means the image built; dockergen never runs the image. Build-time `RUN` steps do execute (see Safety), but the app's start command is never tried, so a build that succeeds can still produce an image that does not start.
+- By default, success means the image built; dockergen does not run the image. Build-time `RUN` steps do execute (see Safety), but the app's start command is not tried, so a build that succeeds can still produce an image that does not start. `--smoke` adds a short, locked-down start; it shows the container came up, not that the app works.
 - The prompt sees file names and one manifest, not the source code.
