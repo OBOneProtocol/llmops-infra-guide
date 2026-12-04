@@ -6,3 +6,4 @@ __pycache__/
 
 Dockerfile.bak-*
 .pytest_cache/
+.venv/
