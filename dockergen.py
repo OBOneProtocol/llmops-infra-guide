@@ -15,6 +15,7 @@ Usage:
     python3 dockergen.py path/to/app --model qwen2.5-coder:7b --attempts 3
     python3 dockergen.py path/to/app --network none
     python3 dockergen.py path/to/app --dry-run
+    python3 dockergen.py path/to/app --smoke      # also start the built image, locked down
     python3 dockergen.py --replay fixtures/node-app-replay.json   # no model, no Docker
 
 Exit codes: 0 a Dockerfile was built (or, with --dry-run, written);
@@ -51,6 +52,9 @@ IGNORED_NAMES = {".git", "node_modules", "__pycache__", ".venv", "venv", "Docker
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # Older and newer docker CLIs word an unreachable daemon differently.
 DAEMON_DOWN = ("Cannot connect to the Docker daemon", "failed to connect to the docker API")
+# Limits for the opt-in --smoke run of the built image.
+SMOKE_PIDS_LIMIT = 64
+SMOKE_MEMORY = "256m"
 
 SYSTEM_RULES = (
     "Reply with only the Dockerfile, no explanation. Use an official, pinned base image tag, "
@@ -202,6 +206,38 @@ def docker_daemon_error() -> str | None:
     return None
 
 
+def smoke_command(tag: str, name: str) -> list[str]:
+    """The `docker run` argv for --smoke: no network, read-only root, no capabilities or
+    privilege escalation, process and memory caps, removed on exit. It never mounts the
+    Docker socket or any host path, and never pulls: only the image just built is run."""
+    return [
+        "docker", "run", "--rm", "--name", name,
+        "--pull", "never",
+        "--network", "none",
+        "--read-only",
+        "--cap-drop", "ALL",
+        "--security-opt", "no-new-privileges",
+        "--pids-limit", str(SMOKE_PIDS_LIMIT),
+        "--memory", SMOKE_MEMORY,
+        tag,
+    ]
+
+
+def docker_smoke(tag: str, timeout: float) -> tuple[bool, str]:
+    """Start the built image briefly. Passing means it was still running after `timeout`
+    seconds (a server that came up) or exited 0; any other exit is a failure."""
+    name = f"dockergen-smoke-{os.getpid()}-{int(time.time())}"
+    try:
+        result = subprocess.run(smoke_command(tag, name), capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=60)
+        return True, f"the container was still running after {timeout:.0f}s; stopped and removed"
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode == 0:
+        return True, "the container exited 0"
+    return False, f"the image built but did not start cleanly: docker run exited {result.returncode}\n{tail(output)}"
+
+
 def load_replay(path: Path) -> dict:
     """Read a replay fixture: a labeled list of recorded model replies and build results."""
     try:
@@ -295,7 +331,7 @@ def write_dockerfile(dockerfile_path: Path, text: str) -> None:
 
 def run(path: Path, attempts: int, generate: Callable[[str], str],
         build: Callable[[Path], tuple[bool, str]], log: Callable[[str], None] = print,
-        dry_run: bool = False) -> bool:
+        dry_run: bool = False, smoke: Callable[[], tuple[bool, str]] | None = None) -> bool:
     dockerfile_path = path / "Dockerfile"
     if dockerfile_path.is_symlink():
         raise RuntimeError(f"{dockerfile_path} is a symlink; refusing to read or overwrite it")
@@ -325,6 +361,12 @@ def run(path: Path, attempts: int, generate: Callable[[str], str],
             log(f"Attempt {attempt} not built: {refusal}")
             continue
         ok, output = build(path)
+        if ok and smoke is not None:
+            started, smoke_output = smoke()
+            log(f"Smoke check on attempt {attempt}: {'passed' if started else 'failed'}: {tail(smoke_output, 5)}")
+            if not started:
+                previous, error = dockerfile, tail(smoke_output)
+                continue
         if ok:
             log(f"Build succeeded on attempt {attempt}. Dockerfile written to {dockerfile_path}")
             return True
@@ -348,13 +390,17 @@ def main(argv: list[str] | None = None) -> int:
                         help="write and print one Dockerfile, do not build it")
     parser.add_argument("--llm-timeout", type=float, default=300)
     parser.add_argument("--build-timeout", type=float, default=900)
+    parser.add_argument("--smoke", action="store_true",
+                        help="after a build, start the image locked down (no network, read-only, "
+                             "no capabilities) for --smoke-timeout seconds; a failed start is retried")
+    parser.add_argument("--smoke-timeout", type=float, default=10)
     parser.add_argument("--replay", type=Path, metavar="FIXTURE",
                         help="play back a recorded run from a fixture file; no model or Docker needed")
     args = parser.parse_args(argv)
 
     if args.replay is not None:
-        if args.project is not None or args.dry_run:
-            print("error: --replay takes no project or --dry-run", file=sys.stderr)
+        if args.project is not None or args.dry_run or args.smoke:
+            print("error: --replay takes no project, --dry-run or --smoke", file=sys.stderr)
             return 2
         try:
             return 0 if replay(args.replay) else 1
@@ -363,6 +409,12 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     if args.project is None:
         print("error: a project directory is required (or use --replay FIXTURE)", file=sys.stderr)
+        return 2
+    if args.smoke and args.dry_run:
+        print("error: --smoke needs a build and cannot be combined with --dry-run", file=sys.stderr)
+        return 2
+    if args.smoke_timeout <= 0:
+        print("error: --smoke-timeout must be positive", file=sys.stderr)
         return 2
     if not args.project.is_dir():
         print(f"error: {args.project} is not a directory", file=sys.stderr)
@@ -392,6 +444,7 @@ def main(argv: list[str] | None = None) -> int:
             generate=lambda prompt: ollama_generate(prompt, args.model, args.url, args.llm_timeout),
             build=lambda path: docker_build(path, args.tag, args.build_timeout, args.network),
             dry_run=args.dry_run,
+            smoke=(lambda: docker_smoke(args.tag, args.smoke_timeout)) if args.smoke else None,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

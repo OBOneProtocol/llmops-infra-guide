@@ -442,7 +442,7 @@ FIXTURE = ROOT / "fixtures/node-app-replay.json"
 
 def no_outside_world(monkeypatch):
     """Fail the test if replay reaches for the model, Docker or the network."""
-    for name in ("ollama_generate", "docker_build", "docker_daemon_error"):
+    for name in ("ollama_generate", "docker_build", "docker_daemon_error", "docker_smoke"):
         monkeypatch.setattr(dg, name, lambda *a, _n=name, **k: pytest.fail(f"replay called {_n}"))
     monkeypatch.setattr(dg.subprocess, "run", lambda *a, **k: pytest.fail("replay ran a subprocess"))
     monkeypatch.setattr(dg.urllib.request, "urlopen", lambda *a, **k: pytest.fail("replay opened a URL"))
@@ -528,7 +528,7 @@ def test_replay_missing_fixture_exits_2(tmp_path):
     assert dg.main(["--replay", str(tmp_path / "missing.json")]) == 2
 
 
-@pytest.mark.parametrize("extra", [["somedir"], ["--dry-run"]])
+@pytest.mark.parametrize("extra", [["somedir"], ["--dry-run"], ["--smoke"]])
 def test_replay_rejects_other_modes(extra):
     assert dg.main(["--replay", str(FIXTURE), *extra]) == 2
 
@@ -536,3 +536,110 @@ def test_replay_rejects_other_modes(extra):
 def test_project_required_without_replay(capsys):
     assert dg.main([]) == 2
     assert "--replay" in capsys.readouterr().err
+
+
+# --- --smoke ---------------------------------------------------------------------
+
+def test_smoke_command_is_locked_down():
+    cmd = dg.smoke_command("dockergen-test", "dockergen-smoke-1")
+    assert cmd[:2] == ["docker", "run"]
+    assert "--rm" in cmd
+    assert cmd[cmd.index("--network") + 1] == "none"
+    assert "--read-only" in cmd
+    assert cmd[cmd.index("--cap-drop") + 1] == "ALL"
+    assert cmd[cmd.index("--security-opt") + 1] == "no-new-privileges"
+    assert cmd[cmd.index("--pids-limit") + 1] == str(dg.SMOKE_PIDS_LIMIT)
+    assert cmd[cmd.index("--memory") + 1] == dg.SMOKE_MEMORY
+    assert cmd[cmd.index("--pull") + 1] == "never"
+    assert cmd[-1] == "dockergen-test"
+
+
+def test_smoke_command_never_mounts_or_publishes():
+    cmd = dg.smoke_command("dockergen-test", "n")
+    joined = " ".join(cmd)
+    for flag in ("-v", "--volume", "--mount", "-p", "--publish", "-P", "--privileged",
+                 "--cap-add", "--device", "--volumes-from", "--network=host", "--ipc", "--pid", "--userns"):
+        assert flag not in cmd
+    assert "docker.sock" not in joined
+    assert not any(part.startswith("/") or ":/" in part for part in cmd)
+
+
+def test_docker_smoke_runs_the_locked_down_argv_with_a_time_limit(monkeypatch):
+    calls = []
+
+    class Result:
+        returncode, stdout, stderr = 0, "hello\n", ""
+
+    monkeypatch.setattr(dg.subprocess, "run", lambda cmd, **kw: (calls.append((cmd, kw)), Result())[1])
+    assert dg.docker_smoke("t", 7) == (True, "the container exited 0")
+    cmd, kw = calls[0]
+    assert kw["timeout"] == 7
+    for flag in ("--rm", "--read-only", "--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory"):
+        assert flag in cmd
+
+
+def test_docker_smoke_still_running_at_timeout_passes_and_is_removed(monkeypatch):
+    calls = []
+
+    def fake_run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "run"]:
+            raise dg.subprocess.TimeoutExpired(cmd, kw["timeout"])
+        return None
+
+    monkeypatch.setattr(dg.subprocess, "run", fake_run)
+    ok, message = dg.docker_smoke("t", 5)
+    assert ok and "still running" in message
+    name = calls[0][calls[0].index("--name") + 1]
+    assert calls[1] == ["docker", "rm", "-f", name]
+
+
+def test_docker_smoke_failed_start_fails(monkeypatch):
+    class Result:
+        returncode, stdout = 125, ""
+        stderr = "docker: Error response from daemon: unable to find user go: no matching entries in passwd file."
+
+    monkeypatch.setattr(dg.subprocess, "run", lambda cmd, **kw: Result())
+    ok, message = dg.docker_smoke("t", 5)
+    assert not ok
+    assert "exited 125" in message and "unable to find user go" in message
+
+
+def test_smoke_is_off_by_default(tmp_path, monkeypatch):
+    p = make_project(tmp_path, {"main.go": ""})
+    fake_main_env(monkeypatch, ["FROM golang:1.22\n"], [(True, "")])
+    monkeypatch.setattr(dg, "docker_smoke", lambda *a: pytest.fail("smoke ran without --smoke"))
+    assert dg.main([str(p)]) == 0
+
+
+def test_smoke_failure_goes_back_to_the_model(tmp_path, monkeypatch):
+    p = make_project(tmp_path, {"main.go": ""})
+    prompts = []
+    replies = iter(["FROM golang:1.22\nUSER go\n", "FROM golang:1.22\n"])
+    fake_main_env(monkeypatch, [], [(True, ""), (True, "")])
+    monkeypatch.setattr(dg, "ollama_generate", lambda prompt, *a: (prompts.append(prompt), next(replies))[1])
+    smokes = iter([(False, "docker run exited 125\nunable to find user go"), (True, "the container exited 0")])
+    seen = []
+    monkeypatch.setattr(dg, "docker_smoke", lambda tag, timeout: (seen.append((tag, timeout)), next(smokes))[1])
+    assert dg.main([str(p), "--smoke", "--smoke-timeout", "4"]) == 0
+    assert seen == [("dockergen-test", 4), ("dockergen-test", 4)]
+    assert "unable to find user go" in prompts[1] and "USER go" in prompts[1]
+
+
+def test_smoke_failing_every_attempt_exits_1(tmp_path, monkeypatch):
+    p = make_project(tmp_path, {"main.go": ""})
+    fake_main_env(monkeypatch, ["FROM a\n", "FROM b\n"], [(True, ""), (True, "")])
+    monkeypatch.setattr(dg, "docker_smoke", lambda tag, timeout: (False, "exited 1"))
+    assert dg.main([str(p), "--smoke", "--attempts", "2"]) == 1
+
+
+def test_smoke_not_run_after_failed_build(tmp_path, monkeypatch):
+    p = make_project(tmp_path, {"main.go": ""})
+    fake_main_env(monkeypatch, ["FROM a\n"], [(False, "boom")])
+    monkeypatch.setattr(dg, "docker_smoke", lambda *a: pytest.fail("smoke ran after a failed build"))
+    assert dg.main([str(p), "--smoke", "--attempts", "1"]) == 1
+
+
+@pytest.mark.parametrize("args", [["--smoke", "--dry-run"], ["--smoke", "--smoke-timeout", "0"]])
+def test_smoke_bad_combinations_exit_2(tmp_path, args):
+    assert dg.main([str(tmp_path), *args]) == 2
