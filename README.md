@@ -2,6 +2,8 @@
 
 **The tool in this repo is dockergen. It writes Dockerfiles with a local model and checks them with `docker build`.**
 
+**Who it's for:** developers containerizing a small service who want a first Dockerfile that has actually built, not one that only looks right.
+
 [![tests](https://github.com/OBOneProtocol/llmops-infra-guide/actions/workflows/tests.yml/badge.svg)](https://github.com/OBOneProtocol/llmops-infra-guide/actions/workflows/tests.yml)
 ![Python 3.11 to 3.14](https://img.shields.io/badge/python-3.11_to_3.14-3776AB?style=flat&logo=python&logoColor=white)
 ![No dependencies](https://img.shields.io/badge/dependencies-standard_library_only-555?style=flat)
@@ -19,11 +21,10 @@
 
 A model can write a Dockerfile that reads well and still doesn't build.
 dockergen doesn't take the model's word for it: `docker build` decides, and when
-a build fails, the error goes back to the model for the next attempt. A
-successful build is the only thing that counts as success. Every Dockerfile is
-printed before it is built, an existing `Dockerfile` is backed up first, and
-`--dry-run` lets you review one without building anything. The failures seen so
-far are logged in [FAILURES.md](FAILURES.md).
+a build fails, the error goes back to the model for the next attempt. Nothing
+counts as success until the build passes, and with `--smoke`, until the image
+starts. The failures seen so far are logged in [FAILURES.md](FAILURES.md), and
+the safety defaults are under [Safety](#safety).
 
 ## Requirements
 
@@ -45,7 +46,7 @@ far are logged in [FAILURES.md](FAILURES.md).
 git clone https://github.com/OBOneProtocol/llmops-infra-guide.git
 cd llmops-infra-guide
 python3 dockergen.py --replay fixtures/node-app-replay.json   # watch the loop: no model, no Docker
-ollama pull qwen2.5-coder:7b          # needs Ollama and Docker running locally
+ollama pull qwen2.5-coder:7b          # needs Ollama; the build steps below also need Docker
 python3 dockergen.py samples/flask-app --dry-run   # write and print, build nothing
 python3 dockergen.py samples/flask-app             # generate, build, retry on failure
 ```
