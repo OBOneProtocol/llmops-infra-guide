@@ -1,10 +1,10 @@
 # Security
 
-## Reporting a vulnerability
+## Reporting a security problem
 
 Please report security problems privately, not in a public issue. Open the
-**Security** tab of this repository and click **Report a vulnerability**. That
-sends the report to me through GitHub's private vulnerability reporting.
+**Security** tab of this repository and use the private reporting button there. That
+sends the report to me through GitHub's private reporting.
 
 Include what you ran (the command and any flags), the Dockerfile or project
 that triggered it, what you expected, and what happened. A minimal project that
