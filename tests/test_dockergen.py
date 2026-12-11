@@ -643,3 +643,116 @@ def test_smoke_not_run_after_failed_build(tmp_path, monkeypatch):
 @pytest.mark.parametrize("args", [["--smoke", "--dry-run"], ["--smoke", "--smoke-timeout", "0"]])
 def test_smoke_bad_combinations_exit_2(tmp_path, args):
     assert dg.main([str(tmp_path), *args]) == 2
+
+
+# --- .dockerignore ---------------------------------------------------------------
+
+SAMPLES = sorted(p.name for p in (ROOT / "samples").iterdir() if p.is_dir())
+REQUIRED_IGNORES = [".env", ".env.*", ".git", ".gitignore", "*.pem", "*.key", "id_rsa*", "*.p12", "*.pfx",
+                    ".ssh/", ".aws/", ".netrc", ".npmrc", ".pypirc", "credentials*", "secrets/",
+                    "*.tfstate*", ".venv", "venv", "__pycache__", "node_modules", ".cache/huggingface",
+                    "*.gguf", "*.safetensors", "*.bin"]
+
+
+def copy_sample(tmp_path, name):
+    import shutil
+    project = tmp_path / name
+    shutil.copytree(ROOT / "samples" / name, project)
+    return project
+
+
+def ignore_lines(text):
+    return {line.strip() for line in text.splitlines() if line.strip() and not line.startswith("#")}
+
+
+def test_default_dockerignore_has_every_required_entry():
+    assert set(REQUIRED_IGNORES) <= ignore_lines(dg.DOCKERIGNORE)
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+def test_dockerignore_created_when_absent(tmp_path, monkeypatch, sample):
+    p = copy_sample(tmp_path, sample)
+    assert not (p / ".dockerignore").exists()
+    fake_main_env(monkeypatch, ["FROM x\n"], [])
+    assert dg.main([str(p), "--dry-run"]) == 0
+    written = (p / ".dockerignore").read_text()
+    assert written == dg.DOCKERIGNORE and ".env" in ignore_lines(written)
+    assert not list(p.glob(".dockerignore.*.tmp"))
+    assert not (ROOT / "samples" / sample / ".dockerignore").exists()  # the real sample is untouched
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+def test_existing_dockerignore_is_never_modified(tmp_path, monkeypatch, capsys, sample):
+    p = copy_sample(tmp_path, sample)
+    (p / ".dockerignore").write_text(".env\n.git\nbuild/\n")
+    fake_main_env(monkeypatch, ["FROM x\n"], [(True, "")])
+    assert dg.main([str(p)]) == 0
+    assert (p / ".dockerignore").read_text() == ".env\n.git\nbuild/\n"
+    assert "does not exclude" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+@pytest.mark.parametrize("content, missing", [
+    ("build/\n", ".env or .git"),
+    (".env\n", ".git"),
+    ("# .git\n.git/\n", ".env"),
+])
+def test_existing_dockerignore_without_env_or_git_warns(tmp_path, monkeypatch, capsys, sample, content, missing):
+    p = copy_sample(tmp_path, sample)
+    (p / ".dockerignore").write_text(content)
+    fake_main_env(monkeypatch, ["FROM x\n"], [])
+    assert dg.main([str(p), "--dry-run"]) == 0
+    assert (p / ".dockerignore").read_text() == content
+    assert f"does not exclude {missing};" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+def test_symlinked_dockerignore_is_left_alone(tmp_path, monkeypatch, capsys, sample):
+    target = tmp_path / "outside.txt"
+    target.write_text("keep me\n")
+    p = copy_sample(tmp_path, sample)
+    (p / ".dockerignore").symlink_to(target)
+    fake_main_env(monkeypatch, ["FROM x\n"], [])
+    assert dg.main([str(p), "--dry-run"]) == 0
+    assert (p / ".dockerignore").is_symlink() and target.read_text() == "keep me\n"
+    assert ".dockerignore is a symlink" in capsys.readouterr().err
+
+
+def test_dangling_symlinked_dockerignore_is_not_followed(tmp_path, monkeypatch):
+    target = tmp_path / "would-be-created.txt"
+    p = copy_sample(tmp_path, "go-app")
+    (p / ".dockerignore").symlink_to(target)
+    fake_main_env(monkeypatch, ["FROM x\n"], [])
+    assert dg.main([str(p), "--dry-run"]) == 0
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("sample", SAMPLES)
+def test_no_dockerignore_flag_skips_it(tmp_path, monkeypatch, sample):
+    p = copy_sample(tmp_path, sample)
+    fake_main_env(monkeypatch, ["FROM x\n"], [])
+    assert dg.main([str(p), "--dry-run", "--no-dockerignore"]) == 0
+    assert not (p / ".dockerignore").exists()
+
+
+def test_dockerignore_race_never_replaces_a_new_file(tmp_path, monkeypatch, capsys):
+    p = make_project(tmp_path, {"main.go": ""})
+    real_link = dg.os.link
+
+    def link_after_someone_else(src, dst):
+        Path(dst).write_text("theirs\n")
+        return real_link(src, dst)
+
+    monkeypatch.setattr(dg.os, "link", link_after_someone_else)
+    dg.ensure_dockerignore(p, log=lambda m: None)
+    assert (p / ".dockerignore").read_text() == "theirs\n"
+    assert not list(p.glob(".dockerignore.*.tmp"))
+    assert "leaving it alone" in capsys.readouterr().err
+
+
+def test_dockerignore_written_before_the_first_build(tmp_path):
+    p = make_project(tmp_path, {"main.go": ""})
+    seen = []
+    dg.run(p, 1, generate=lambda pr: "FROM x\n",
+           build=lambda path: (seen.append((path / ".dockerignore").exists()), (True, ""))[1], **QUIET)
+    assert seen == [True]

@@ -16,13 +16,15 @@ Usage:
     python3 dockergen.py path/to/app --network none
     python3 dockergen.py path/to/app --dry-run
     python3 dockergen.py path/to/app --smoke      # also start the built image, locked down
+    python3 dockergen.py path/to/app --no-dockerignore   # do not write a .dockerignore
     python3 dockergen.py --replay fixtures/node-app-replay.json   # no model, no Docker
 
 Exit codes: 0 a Dockerfile was built (or, with --dry-run, written);
 1 every attempt failed or was refused (the last Dockerfile is left in place);
 2 usage or setup error (bad arguments, Docker missing or its daemon unreachable,
 Ollama unreachable or returning an empty or malformed reply, symlinked
-Dockerfile, unreadable or malformed replay fixture).
+Dockerfile, a .dockerignore that cannot be written, unreadable or malformed
+replay fixture).
 """
 
 from __future__ import annotations
@@ -55,6 +57,40 @@ DAEMON_DOWN = ("Cannot connect to the Docker daemon", "failed to connect to the 
 # Limits for the opt-in --smoke run of the built image.
 SMOKE_PIDS_LIMIT = 64
 SMOKE_MEMORY = "256m"
+
+# Written as .dockerignore when the project has none, so `COPY . .` does not pull
+# common secret files, VCS data, local environments or model weights into the image.
+# It narrows the build context; it does not make secrets safe.
+DOCKERIGNORE = """\
+# Written by dockergen because the project had no .dockerignore. Edit freely;
+# dockergen never changes an existing .dockerignore.
+.env
+.env.*
+.git
+.gitignore
+*.pem
+*.key
+id_rsa*
+*.p12
+*.pfx
+.ssh/
+.aws/
+.netrc
+.npmrc
+.pypirc
+credentials*
+secrets/
+*.tfstate*
+.venv
+venv
+__pycache__
+node_modules
+.cache/huggingface
+*.gguf
+*.safetensors
+*.bin
+Dockerfile.bak-*
+"""
 
 SYSTEM_RULES = (
     "Reply with only the Dockerfile, no explanation. Use an official, pinned base image tag, "
@@ -329,9 +365,64 @@ def write_dockerfile(dockerfile_path: Path, text: str) -> None:
         fh.write(text)
 
 
+def _ignore_covers(lines: set[str], name: str) -> bool:
+    """True if a .dockerignore line plainly excludes `name` at the context root."""
+    return bool(lines & {name, f"{name}*", f"/{name}", f"**/{name}", f"{name}/", "*"})
+
+
+def ensure_dockerignore(path: Path, log: Callable[[str], None] = print) -> None:
+    """Write DOCKERIGNORE to path/.dockerignore if there is none.
+
+    An existing .dockerignore is never modified: dockergen only warns if it does not
+    exclude .env or .git. A symlinked one is left alone with a warning. The new file
+    is written to a temporary file in the same directory and then linked into place,
+    which fails rather than replacing anything that appeared in the meantime.
+    """
+    target = path / ".dockerignore"
+    if target.is_symlink():
+        warn(f"{target} is a symlink; leaving it alone and not checking it")
+        return
+    if target.exists():
+        try:
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
+                lines = {line.strip() for line in fh if line.strip() and not line.lstrip().startswith("#")}
+        except OSError as exc:
+            warn(f"cannot read {target}: {exc}")
+            return
+        missing = [name for name in (".env", ".git") if not _ignore_covers(lines, name)]
+        if missing:
+            warn(f"{target} does not exclude {' or '.join(missing)}; `COPY . .` may copy them into the image")
+        return
+    fd, tmp = tempfile.mkstemp(prefix=".dockerignore.", suffix=".tmp", dir=path)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(DOCKERIGNORE)
+        os.chmod(tmp, 0o644)
+        try:
+            os.link(tmp, target)  # never replaces an existing file or link
+        except FileExistsError:
+            warn(f"{target} appeared while dockergen was writing one; leaving it alone")
+            return
+        except OSError:
+            if os.path.lexists(target):
+                warn(f"{target} appeared while dockergen was writing one; leaving it alone")
+                return
+            os.rename(tmp, target)  # filesystems without hard links
+            tmp = None
+    except OSError as exc:
+        raise RuntimeError(f"cannot write {target}: {exc}") from exc
+    finally:
+        if tmp is not None and os.path.lexists(tmp):
+            os.unlink(tmp)
+    log(f"Wrote {target} (the project had none); it narrows what `COPY . .` picks up, "
+        "it does not make secrets safe")
+
+
 def run(path: Path, attempts: int, generate: Callable[[str], str],
         build: Callable[[Path], tuple[bool, str]], log: Callable[[str], None] = print,
-        dry_run: bool = False, smoke: Callable[[], tuple[bool, str]] | None = None) -> bool:
+        dry_run: bool = False, smoke: Callable[[], tuple[bool, str]] | None = None,
+        dockerignore: bool = True) -> bool:
     dockerfile_path = path / "Dockerfile"
     if dockerfile_path.is_symlink():
         raise RuntimeError(f"{dockerfile_path} is a symlink; refusing to read or overwrite it")
@@ -340,6 +431,8 @@ def run(path: Path, attempts: int, generate: Callable[[str], str],
         log(f"Existing Dockerfile backed up to {backup.name}")
 
     context = inspect_project(path)
+    if dockerignore:
+        ensure_dockerignore(path, log)
     previous: str | None = None
     error: str | None = None
     for attempt in range(1, attempts + 1):
@@ -394,6 +487,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="after a build, start the image locked down (no network, read-only, "
                              "no capabilities) for --smoke-timeout seconds; a failed start is retried")
     parser.add_argument("--smoke-timeout", type=float, default=10)
+    parser.add_argument("--no-dockerignore", action="store_true",
+                        help="do not write a .dockerignore when the project has none")
     parser.add_argument("--replay", type=Path, metavar="FIXTURE",
                         help="play back a recorded run from a fixture file; no model or Docker needed")
     args = parser.parse_args(argv)
@@ -445,6 +540,7 @@ def main(argv: list[str] | None = None) -> int:
             build=lambda path: docker_build(path, args.tag, args.build_timeout, args.network),
             dry_run=args.dry_run,
             smoke=(lambda: docker_smoke(args.tag, args.smoke_timeout)) if args.smoke else None,
+            dockerignore=not args.no_dockerignore,
         )
     except RuntimeError as exc:
         print(f"error: {exc}", file=sys.stderr)

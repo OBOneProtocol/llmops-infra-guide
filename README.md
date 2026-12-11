@@ -102,13 +102,14 @@ python3 dockergen.py --replay fixtures/node-app-replay.json   # play back a fixt
 | `--llm-timeout`, `--build-timeout` | `300`, `900` s | per-call limits |
 | `--smoke` | off | after a successful build, start the image locked down (see Safety); a failed start goes back to the model as a failed attempt |
 | `--smoke-timeout` | `10` s | how long the smoke run may last; still running at the limit counts as started, and the container is removed |
+| `--no-dockerignore` | off | don't write a `.dockerignore` when the project has none (see Safety) |
 | `--replay FIXTURE` | off | play back a recorded or illustrative run from a fixture; no project, model or Docker needed |
 
 | Exit code | Meaning |
 |---|---|
 | `0` | a Dockerfile was written and built (with `--smoke`: and the image started; with `--dry-run`: written and printed, not built; with `--replay`: the replayed run ended in a build) |
 | `1` | every attempt failed to build, failed the smoke check or was refused by `check_dockerfile` (with `--dry-run`: the one Dockerfile would be refused); the last Dockerfile is left for inspection |
-| `2` | usage or setup error: not a directory, `--attempts` below 1, Docker not on PATH or its daemon unreachable, Ollama unreachable or its reply malformed or empty, `Dockerfile` is a symlink, replay fixture missing or malformed |
+| `2` | usage or setup error: not a directory, `--attempts` below 1, Docker not on PATH or its daemon unreachable, Ollama unreachable or its reply malformed or empty, `Dockerfile` is a symlink, a new `.dockerignore` can't be written, replay fixture missing or malformed |
 
 ## Safety
 
@@ -118,7 +119,7 @@ python3 dockergen.py --replay fixtures/node-app-replay.json   # play back a fixt
 - **`--smoke` is off by default.** When you turn it on, the built image is started once with `docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges --pids-limit 64 --memory 256m`, for at most `--smoke-timeout` seconds. It never mounts the Docker socket or any host path and publishes no ports. Passing means the container was still running at the time limit (then it is removed) or exited 0; any other exit, such as `docker run` exit 125 for a missing user, fails the attempt.
 - **Refused features.** A Dockerfile is not built if it uses a `# syntax=` directive (custom BuildKit frontend), `--mount=`, `--network=` or `--security=` flags, or `ADD` from an `http(s)://` URL.
 - **Symlinks.** A `Dockerfile` that is a symlink stops the run (exit 2) and the file is written with `O_NOFOLLOW`. A dependency manifest that is a symlink or resolves outside the project is skipped, so it never reaches the prompt.
-- **`COPY . .` copies everything** in the project directory, including files like `.env`, unless a `.dockerignore` excludes them. The image stays local, but check before you push it anywhere.
+- **`.dockerignore`.** If the project has none, dockergen writes a conservative one before the first build. It excludes `.env` files, keys and credential files, `.git`, virtualenvs, `node_modules`, the Hugging Face cache and model weights (the full list is `DOCKERIGNORE` in `dockergen.py`). An existing `.dockerignore` is never changed; dockergen only warns if it doesn't exclude `.env` or `.git`, and a symlinked one is left alone with a warning. `--no-dockerignore` skips this. It does not make secrets safe: build args, an `env_file` in your compose setup, and any secret file not on the list still reach the image or container. Check the image before you push it anywhere.
 - **Remote `--url`.** The prompt (top-level file names, one dependency manifest, and on retries the previous Dockerfile and build output) goes to whatever `--url` points at. dockergen warns when the host is not `localhost`, `127.0.0.1` or `::1`.
 
 No third-party Python packages are needed; the tool uses only the standard library.
@@ -135,7 +136,7 @@ python3 -m pip install --require-hashes -r requirements-dev.txt
 python3 -m pytest -q
 ```
 
-The tests run offline: the model and `docker build` are replaced by fakes, so they check the loop itself (retry prompt contents, error truncation, backups that never overwrite, exit codes 0/1/2 from `main()`), reply parsing (fence variants, empty and malformed Ollama replies), the safety checks (each refused pattern, refused Dockerfiles never built, symlinks, `--dry-run`, the remote `--url` warning), the sample manifests, `--replay` (no model, Docker, subprocess or URL is touched) and the `--smoke` command (every lockdown flag is in the argv, no mounts or published ports). CI runs them on every push on Python 3.11 to 3.14, with read-only permissions, SHA-pinned actions and hash-checked test dependencies.
+The tests run offline: the model and `docker build` are replaced by fakes, so they check the loop itself (retry prompt contents, error truncation, backups that never overwrite, exit codes 0/1/2 from `main()`), reply parsing (fence variants, empty and malformed Ollama replies), the safety checks (each refused pattern, refused Dockerfiles never built, symlinks, `--dry-run`, the remote `--url` warning, the generated `.dockerignore` on every sample), the sample manifests, `--replay` (no model, Docker, subprocess or URL is touched) and the `--smoke` command (every lockdown flag is in the argv, no mounts or published ports). CI runs them on every push on Python 3.11 to 3.14, with read-only permissions, SHA-pinned actions and hash-checked test dependencies.
 
 One end-to-end test needs a real Ollama model and Docker, so it is skipped by default and in CI:
 
