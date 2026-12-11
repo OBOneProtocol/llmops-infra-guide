@@ -144,7 +144,7 @@ python3 -m pytest -m integration                      # builds a copy of samples
 DOCKERGEN_MODEL=qwen2.5-coder:1.5b DOCKERGEN_SAMPLE=flask-app python3 -m pytest -m integration
 ```
 
-To keep a record, `scripts/retest.py` runs dockergen on a copy of one sample and appends a dated row (with the dockergen commit SHA, model, flags, exit code and outcome) to `results/retest-log.md`. Failed runs are recorded too.
+To keep a record, `scripts/retest.py` runs dockergen on a copy of one sample and appends a dated row (with the dockergen commit SHA, model, flags, exit code and outcome) to `results/retest-log.md`, creating the folder and file on its first run. Failed runs are recorded too. No retest log is committed to this repo yet.
 
 ```bash
 python3 scripts/retest.py --model qwen2.5-coder:7b --sample go-app --network none --smoke
