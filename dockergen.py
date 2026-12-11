@@ -60,6 +60,8 @@ SMOKE_MEMORY = "256m"
 
 # Written as .dockerignore when the project has none, so `COPY . .` does not pull
 # common secret files, VCS data, local environments or model weights into the image.
+# Secret-type entries and weight formats also have a **/ form so nested copies are
+# excluded; *.bin stays root-only because nested .bin files are often real build inputs.
 # It narrows the build context; it does not make secrets safe.
 DOCKERIGNORE = """\
 # Written by dockergen because the project had no .dockerignore. Edit freely;
@@ -90,6 +92,24 @@ node_modules
 *.safetensors
 *.bin
 Dockerfile.bak-*
+# Docker matches patterns from the context root; these catch the same files in subdirectories.
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/id_rsa*
+**/*.p12
+**/*.pfx
+**/credentials*
+**/secrets/
+**/*.tfstate*
+**/.ssh/
+**/.aws/
+**/.netrc
+**/.npmrc
+**/.pypirc
+**/*.gguf
+**/*.safetensors
 """
 
 SYSTEM_RULES = (

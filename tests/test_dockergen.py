@@ -669,6 +669,26 @@ def test_default_dockerignore_has_every_required_entry():
     assert set(REQUIRED_IGNORES) <= ignore_lines(dg.DOCKERIGNORE)
 
 
+NESTED_SECRETS = [".env", ".env.*", "*.pem", "*.key", "id_rsa*", "*.p12", "*.pfx", "credentials*", "secrets/",
+                  "*.tfstate*", ".ssh/", ".aws/", ".netrc", ".npmrc", ".pypirc", "*.gguf", "*.safetensors"]
+
+
+def test_default_dockerignore_covers_nested_secrets():
+    # Docker anchors patterns at the context root, so app/.env needs **/.env as well as .env.
+    lines = ignore_lines(dg.DOCKERIGNORE)
+    for entry in NESTED_SECRETS:
+        assert entry in lines and f"**/{entry}" in lines, entry
+
+
+@pytest.mark.parametrize("nested", ["app/.env", "config/server.key", "deploy/certs/tls.pem",
+                                    "infra/terraform.tfstate.backup", "home/.ssh/", "models/q4.gguf"])
+def test_nested_secret_paths_match_a_recursive_pattern(nested):
+    import fnmatch
+    recursive = [line[3:] for line in ignore_lines(dg.DOCKERIGNORE) if line.startswith("**/")]
+    name = nested.rstrip("/").rsplit("/", 1)[-1]
+    assert any(fnmatch.fnmatchcase(name, pat.rstrip("/")) for pat in recursive), nested
+
+
 @pytest.mark.parametrize("sample", SAMPLES)
 def test_dockerignore_created_when_absent(tmp_path, monkeypatch, sample):
     p = copy_sample(tmp_path, sample)
